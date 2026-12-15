@@ -2,6 +2,7 @@
 import React, { createContext, useContext, useState, useEffect, ReactNode, useMemo } from 'react';
 import { AuthUser } from '../types';
 import { authService } from './service';
+import { installSupabaseAppStateRefresh } from '../../core/client';
 
 interface AuthContextState {
   user: AuthUser | null;
@@ -44,10 +45,12 @@ export function AuthProvider({ children }: AuthProviderProps) {
   useEffect(() => {
     let isMounted = true;
     let authSubscription: any = null;
+    let removeAppStateListener = () => undefined;
 
     const initializeAuth = async () => {
       
       try {
+        removeAppStateListener = installSupabaseAppStateRefresh();
         const currentUser = await authService.getCurrentUser();
         
         if (isMounted) {
@@ -83,6 +86,7 @@ export function AuthProvider({ children }: AuthProviderProps) {
       if (authSubscription?.unsubscribe) {
         authSubscription.unsubscribe();
       }
+      removeAppStateListener();
     };
   }, []); // Empty dependency array ensures single execution
   const contextValue: AuthContextType = {

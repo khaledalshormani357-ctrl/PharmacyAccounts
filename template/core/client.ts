@@ -1,6 +1,6 @@
 // @ts-nocheck
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
-import { Platform } from 'react-native';
+import { AppState, Platform } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import 'react-native-url-polyfill/auto';
 import { SupabaseConfig } from './types';
@@ -48,7 +48,7 @@ class SupabaseManager {
           storage: this.createStorageAdapter(),
           autoRefreshToken: true,
           persistSession: true,
-          detectSessionInUrl: Platform.OS === 'web',
+          detectSessionInUrl: false,
           flowType: 'pkce',
         },
       });
@@ -95,10 +95,28 @@ export const getSharedSupabaseClient = (): SupabaseClient => {
   return SupabaseManager.getClient();
 };
 
+let autoRefreshInstalled = false;
+
+/** Keep token refresh active only while the native app is visible. */
+export const installSupabaseAppStateRefresh = (): (() => void) => {
+  if (Platform.OS === 'web' || autoRefreshInstalled) return () => undefined;
+  autoRefreshInstalled = true;
+  const client = getSharedSupabaseClient();
+  const subscription = AppState.addEventListener('change', state => {
+    if (state === 'active') client.auth.startAutoRefresh();
+    else client.auth.stopAutoRefresh();
+  });
+  client.auth.startAutoRefresh();
+  return () => {
+    subscription.remove();
+    client.auth.stopAutoRefresh();
+    autoRefreshInstalled = false;
+  };
+};
+
 export const safeSupabaseOperation = async <T>(
   operation: (client: SupabaseClient) => Promise<T>
 ): Promise<T> => {
   const client = getSharedSupabaseClient();
   return await operation(client);
 };
-

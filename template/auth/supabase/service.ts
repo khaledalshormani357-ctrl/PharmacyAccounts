@@ -5,6 +5,7 @@ import { configManager } from '../../core/config';
 import { Platform } from 'react-native';
 import * as AuthSession from 'expo-auth-session';
 import * as WebBrowser from 'expo-web-browser';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 
 // Ensure Web platform correctly handles auth callbacks
 WebBrowser.maybeCompleteAuthSession();
@@ -21,6 +22,25 @@ const TIMEOUT_CONFIG = {
   DATA_QUERIES: 8000,  
   SESSION_REFRESH: 5000,
   USER_UPDATE: 15000,
+};
+
+const LOCAL_AUTH_USER_KEY = '@pharmacyaccounts/auth/local-user/v1';
+
+const readCachedAuthUser = async (): Promise<AuthUser | null> => {
+  try {
+    const raw = await AsyncStorage.getItem(LOCAL_AUTH_USER_KEY);
+    return raw ? JSON.parse(raw) as AuthUser : null;
+  } catch {
+    return null;
+  }
+};
+
+const writeCachedAuthUser = async (user: AuthUser): Promise<void> => {
+  try { await AsyncStorage.setItem(LOCAL_AUTH_USER_KEY, JSON.stringify(user)); } catch { /* best effort */ }
+};
+
+const clearCachedAuthUser = async (): Promise<void> => {
+  try { await AsyncStorage.removeItem(LOCAL_AUTH_USER_KEY); } catch { /* best effort */ }
 };
 
 // Utility function to add timeout to any Promise with proper cleanup
@@ -97,11 +117,12 @@ export class AuthService {
   }
 
   async getCurrentUser(): Promise<AuthUser | null> {
+    const cachedUser = await readCachedAuthUser();
     try {
       const session = await safeSupabaseOperation(async (client) => {
         const { data: { session }, error } = await withTimeout(
           client.auth.getSession(),
-          TIMEOUT_CONFIG.DATA_QUERIES,
+          1500,
           'GetSession'
         );
         
@@ -109,10 +130,12 @@ export class AuthService {
         return session;
       }, true);
       
-      if (!session?.user) return null;
+      if (!session?.user) return cachedUser;
 
       // Map session.user to AuthUser (unified for all auth methods)
-      return this.mapSessionToAuthUser(session.user);
+      const user = this.mapSessionToAuthUser(session.user);
+      await writeCachedAuthUser(user);
+      return user;
 
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : 'Unknown getCurrentUser error';
@@ -121,7 +144,7 @@ export class AuthService {
         return null;
       }
       
-      return null;
+      return cachedUser;
     }
   }
 
@@ -259,6 +282,7 @@ export class AuthService {
                 created_at: data.user.created_at,
                 updated_at: data.user.updated_at || data.user.created_at,
               };
+              await writeCachedAuthUser(fallbackUser);
               return { user: fallbackUser };
             }
           } catch (userError) {
@@ -272,6 +296,7 @@ export class AuthService {
               created_at: data.user.created_at,
               updated_at: data.user.updated_at || data.user.created_at,
             };
+            await writeCachedAuthUser(fallbackUser);
             return { user: fallbackUser };
           }
         }
@@ -372,7 +397,15 @@ export class AuthService {
             if (authUser) {
               return { user: authUser };
             } else {
-              return { error: 'Failed to load user profile', user: null, errorType: 'business' };
+              const fallbackUser: AuthUser = {
+                id: data.user.id,
+                email: data.user.email || '',
+                username: data.user.email ? data.user.email.split('@')[0] : `user_${data.user.id.slice(0, 8)}`,
+                created_at: data.user.created_at,
+                updated_at: data.user.updated_at || data.user.created_at,
+              };
+              await writeCachedAuthUser(fallbackUser);
+              return { user: fallbackUser };
             }
           } catch (userError) {
             console.warn('[Template:AuthService] Error retrieving user after sign in:', userError);
@@ -410,6 +443,7 @@ export class AuthService {
           return { error: error.message, errorType: 'business' };
         }
         
+        await clearCachedAuthUser();
         return {};
       });
     } catch (error) {
@@ -583,12 +617,14 @@ export class AuthService {
           if (session?.user) {
             try {
               const authUser = this.mapSessionToAuthUser(session.user);
+              await writeCachedAuthUser(authUser);
               callback(authUser);
             } catch (error) {
               console.warn('[Template:AuthService] Error in auth state change callback:', error);
               callback(null);
             }
-          } else {
+          } else if (event === 'SIGNED_OUT') {
+            await clearCachedAuthUser();
             callback(null);
           }
         }
