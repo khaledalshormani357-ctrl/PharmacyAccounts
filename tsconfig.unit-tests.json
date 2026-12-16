@@ -25,6 +25,7 @@
     "services/drug-catalog-utils.ts",
     "services/expiry-notifications.ts",
     "services/username-login-utils.ts",
-    "supabase/functions/username-login/login-utils.ts"
+    "supabase/functions/username-login/login-utils.ts",
+    "services/secure-session-storage.ts"
   ]
 }

@@ -2,6 +2,8 @@
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
 import { AppState, Platform } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import * as SecureStore from 'expo-secure-store';
+import { SecureSessionStorage } from '../../services/secure-session-storage';
 import 'react-native-url-polyfill/auto';
 import { SupabaseConfig } from './types';
 import { getSupabasePublicConfig } from './supabase-env';
@@ -86,7 +88,9 @@ class SupabaseManager {
         },
       };
     } else {
-      return AsyncStorage;
+      // Native: session chunks in SecureStore (Keychain/Keystore),
+      // migrating any legacy plaintext AsyncStorage session on read.
+      return new SecureSessionStorage(SecureStore, AsyncStorage);
     }
   }
 }

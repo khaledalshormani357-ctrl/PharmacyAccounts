@@ -6,6 +6,8 @@ import { Platform } from 'react-native';
 import * as AuthSession from 'expo-auth-session';
 import * as WebBrowser from 'expo-web-browser';
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import * as SecureStore from 'expo-secure-store';
+import { SecureSessionStorage } from '../../../services/secure-session-storage';
 
 // Ensure Web platform correctly handles auth callbacks
 WebBrowser.maybeCompleteAuthSession();
@@ -25,10 +27,15 @@ const TIMEOUT_CONFIG = {
 };
 
 const LOCAL_AUTH_USER_KEY = '@pharmacyaccounts/auth/local-user/v1';
+// Cached auth profile follows the session into SecureStore on native
+// (legacy AsyncStorage copy migrates on first read); web keeps AsyncStorage.
+const cachedUserStorage = Platform.OS === 'web'
+  ? AsyncStorage
+  : new SecureSessionStorage(SecureStore, AsyncStorage);
 
 const readCachedAuthUser = async (): Promise<AuthUser | null> => {
   try {
-    const raw = await AsyncStorage.getItem(LOCAL_AUTH_USER_KEY);
+    const raw = await cachedUserStorage.getItem(LOCAL_AUTH_USER_KEY);
     return raw ? JSON.parse(raw) as AuthUser : null;
   } catch {
     return null;
@@ -36,11 +43,11 @@ const readCachedAuthUser = async (): Promise<AuthUser | null> => {
 };
 
 const writeCachedAuthUser = async (user: AuthUser): Promise<void> => {
-  try { await AsyncStorage.setItem(LOCAL_AUTH_USER_KEY, JSON.stringify(user)); } catch { /* best effort */ }
+  try { await cachedUserStorage.setItem(LOCAL_AUTH_USER_KEY, JSON.stringify(user)); } catch { /* best effort */ }
 };
 
 const clearCachedAuthUser = async (): Promise<void> => {
-  try { await AsyncStorage.removeItem(LOCAL_AUTH_USER_KEY); } catch { /* best effort */ }
+  try { await cachedUserStorage.removeItem(LOCAL_AUTH_USER_KEY); } catch { /* best effort */ }
 };
 
 // Utility function to add timeout to any Promise with proper cleanup
