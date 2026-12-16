@@ -26,7 +26,11 @@
 --    in pharmacy_profiles.permissions wins over the role default, exactly as
 --    getEffectivePermissions() does locally — but note the override must be
 --    set on the Supabase profile by an admin; local-only overrides do not
---    reach the server. System admins (005) keep full access.
+--    reach the server. System admins (005) pass the permission check, but the
+--    operational policies below stay pharmacy-scoped
+--    (pharmacy_id = current_pharmacy_id()): a system admin with no profile
+--    in a pharmacy gets NO operational data access there. Cross-tenant
+--    membership/pharmacy management remains as 005 defined it.
 --    Consequence to expect after applying: a device whose signed-in user
 --    lacks a domain permission will get RLS errors pushing rows of that
 --    domain; the sync outbox keeps them and reports the error instead of
@@ -48,6 +52,17 @@
 --    system admin does. ALSO disable self-registration in the Dashboard
 --    (Authentication > Providers > Email > "Allow new users to sign up" off)
 --    — that setting lives outside SQL and this file cannot change it.
+--
+-- Declared residuals (verified, not hidden):
+-- - RLS gates domains, not columns/transitions: a sales.create holder can
+--   UPDATE a sale's total/cancelled/deleted_at directly via the API without
+--   sales.cancel. Column/transition guards are a later batch.
+-- - audit_logs INSERT attribution is not bound to auth.uid() (user_id is a
+--   local numeric id): an active member can forge an audit row naming
+--   another user. Binding needs an auth_user_id column + WITH CHECK.
+-- - audit_logs SELECT is member-wide (sync pulls it to every device), not
+--   gated on system.audit.
+begin;
 -- ============================================================================
 
 -- ─── Permission function aligned with the app model ────────────────────────
@@ -65,7 +80,15 @@ as $$
         when jsonb_typeof(p.permissions -> p_permission) = 'boolean'
           then (p.permissions ->> p_permission)::boolean
         else case p.role
-          when 'ADMIN' then true
+          when 'ADMIN' then p_permission in (
+            'sales.view','sales.create','sales.print','sales.return','sales.cancel',
+            'purchases.view','purchases.create','purchases.return',
+            'suppliers.manage','suppliers.pay','inventory.view','inventory.edit',
+            'inventory.adjust','inventory.opening','inventory.samples',
+            'inventory.expiry','customers.view','customers.manage',
+            'customers.collect','customers.credit','finance.reports',
+            'finance.profit','finance.cash','system.users','system.settings',
+            'system.backup','system.audit')
           when 'PHARMACIST' then p_permission in (
             'sales.view','sales.create','sales.print','sales.return',
             'purchases.view','purchases.create','purchases.return',
@@ -359,11 +382,15 @@ create policy suppliers_write_insert on public.suppliers for insert to authentic
 with check (pharmacy_id = public.current_pharmacy_id()
   and public.current_user_has_any_pharmacy_permission(array['suppliers.manage','purchases.create']));
 drop policy if exists suppliers_write_update on public.suppliers;
+-- UPDATE also allows purchases.create: sync pushes suppliers via upsert, and
+-- a purchases.create holder who may INSERT a supplier (above) must be able
+-- to re-push the same row through the ON CONFLICT DO UPDATE path, or the
+-- whole sync batch is rejected by RLS.
 create policy suppliers_write_update on public.suppliers for update to authenticated
 using (pharmacy_id = public.current_pharmacy_id()
-  and public.current_user_has_any_pharmacy_permission(array['suppliers.manage']))
+  and public.current_user_has_any_pharmacy_permission(array['suppliers.manage','purchases.create']))
 with check (pharmacy_id = public.current_pharmacy_id()
-  and public.current_user_has_any_pharmacy_permission(array['suppliers.manage']));
+  and public.current_user_has_any_pharmacy_permission(array['suppliers.manage','purchases.create']));
 revoke delete, truncate on table public.suppliers from authenticated;
 revoke all on table public.suppliers from anon;
 
@@ -463,7 +490,7 @@ as $$
 begin
   -- Invoker (not SECURITY DEFINER) on purpose: current_user must be the
   -- API role ('authenticated'), not the function owner.
-  if current_user in ('authenticated', 'anon') then
+  if current_user in ('authenticated', 'anon', 'service_role') then
     return null; -- silently skip: audit history cannot be altered or hidden
   end if;
   return new; -- database-owner maintenance only
@@ -502,3 +529,5 @@ drop function if exists public.handle_new_auth_user();
 -- one, so current_pharmacy_id() is null and every policy above denies them.
 -- Remember the Dashboard step this file cannot do: disable
 -- "Allow new users to sign up" under Authentication > Providers > Email.
+
+commit;

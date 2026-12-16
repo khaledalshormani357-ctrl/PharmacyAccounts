@@ -71,3 +71,29 @@ test('membership is no longer created from self-signup metadata', () => {
 test('migration is explicit that it is not applied automatically', () => {
   assert.match(sql, /NOT applied|لا يُطبَّق|يدويًا|manually/i);
 });
+
+test('audit immutability covers service_role on UPDATE as well as DELETE', () => {
+  const occurrences = lower.match(/current_user in \('authenticated', 'anon', 'service_role'\)/g) || [];
+  assert.equal(occurrences.length, 2,
+    'both audit triggers must block service_role, not only DELETE');
+});
+
+test('pharmacy ADMIN does not pass unknown/system permission ids', () => {
+  assert.doesNotMatch(lower, /when 'admin' then true/,
+    'ADMIN must be limited to the app permission ids (005 excluded system_admin.manage)');
+  assert.ok(sql.includes("'system.audit'"), 'known app ids listed for ADMIN');
+  assert.ok(!sql.includes("'system_admin.manage'"),
+    'system_admin.manage must never be granted by the pharmacy permission function');
+});
+
+test('suppliers UPDATE accepts purchases.create so sync upsert re-push works', () => {
+  assert.match(lower,
+    /create policy suppliers_write_update[\s\S]*?array\['suppliers\.manage','purchases\.create'\]/,
+    'insert/update permission asymmetry breaks ON CONFLICT DO UPDATE sync batches');
+});
+
+test('migration is transactional and declares its residuals', () => {
+  assert.match(lower, /\nbegin;/);
+  assert.match(lower, /\ncommit;/);
+  assert.match(sql, /Declared residuals/);
+});
