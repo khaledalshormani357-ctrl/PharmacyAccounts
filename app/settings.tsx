@@ -14,6 +14,7 @@ import { usePermissions } from '@/hooks/usePermissions';
 import * as ImagePicker from 'expo-image-picker';
 import * as SecureStore from 'expo-secure-store';
 import * as Print from 'expo-print';
+import NetInfo from '@react-native-community/netinfo';
 
 function escapePrintText(value: string): string {
   return value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
@@ -43,6 +44,7 @@ export default function SettingsScreen() {
   const [syncStatus, setSyncStatus] = useState<SyncStatus | null>(null);
   const [syncing, setSyncing] = useState(false);
   const [syncMessage, setSyncMessage] = useState('');
+  const [isOnline, setIsOnline] = useState<boolean | null>(null);
 
   /** The shared Supabase client, or undefined when Supabase is not
    * configured on this device (getSharedSupabaseClient throws then). */
@@ -63,6 +65,12 @@ export default function SettingsScreen() {
   };
 
   const handleSyncNow = async () => {
+    const net = await NetInfo.fetch().catch(() => null);
+    if (net && net.isConnected === false) {
+      setIsOnline(false);
+      setSyncMessage('غير متصل بالإنترنت: تبقى التغييرات المعلّقة محفوظة على الجهاز وتُزامن عند عودة الاتصال.');
+      return;
+    }
     const client = getSyncClient();
     if (!client) {
       setSyncMessage('المزامنة غير مهيأة على هذا الجهاز: أضف بيانات Supabase ثم أعد المحاولة.');
@@ -110,6 +118,10 @@ export default function SettingsScreen() {
     setOpeningBalanceTotal(getOpeningBalance());
     SecureStore.getItemAsync('gemini_api_key').then(value => setGeminiApiKey(value || '')).catch(() => undefined);
     void refreshSyncStatus();
+    const unsubscribeNet = NetInfo.addEventListener(state => {
+      setIsOnline(state.isConnected === null ? null : state.isConnected && state.isInternetReachable !== false);
+    });
+    return unsubscribeNet;
   }, []);
 
   const handleSave = async () => {
@@ -286,6 +298,10 @@ export default function SettingsScreen() {
         <Text style={{ fontSize: 13, fontWeight: '700', color: theme.colors.textPrimary, textAlign: 'right', marginBottom: 12, borderRightWidth: 3, borderRightColor: theme.colors.primary, paddingRight: 8 }}>المزامنة السحابية</Text>
         <View style={{ backgroundColor: theme.colors.surface, borderRadius: 12, borderWidth: 1, borderColor: theme.colors.border, padding: 14, marginBottom: 14 }}>
           <Text style={{ fontSize: 14, color: theme.colors.textPrimary, textAlign: 'right', marginBottom: 6 }}>الحالة: {syncStateLabel}</Text>
+          <Text style={{ fontSize: 12, fontWeight: '700', color: isOnline === false ? '#B3261E' : theme.colors.textSecondary, textAlign: 'right', marginBottom: 6 }}>
+            الاتصال: {isOnline === null ? 'جارٍ التحقق…' : isOnline ? 'متصل بالإنترنت' : 'غير متصل — العمل المحلي مستمر والتغييرات محفوظة'}
+          </Text>
+          {syncStatus?.lastError ? <Text style={{ fontSize: 12, color: '#B3261E', textAlign: 'right', marginBottom: 6 }}>آخر خطأ مزامنة: {syncStatus.lastError}</Text> : null}
           <Text style={{ fontSize: 12, color: theme.colors.textSecondary, textAlign: 'right', marginBottom: 6 }}>
             آخر مزامنة: {syncStatus?.lastSyncAt ? new Date(syncStatus.lastSyncAt).toLocaleString('ar') : 'لم تتم مزامنة بعد'}
           </Text>
@@ -294,8 +310,8 @@ export default function SettingsScreen() {
           </Text>
           <TouchableOpacity
             onPress={() => { void handleSyncNow(); }}
-            disabled={syncing}
-            style={{ backgroundColor: theme.colors.primary, borderRadius: 8, padding: 12, alignItems: 'center', opacity: syncing ? 0.5 : 1 }}
+            disabled={syncing || isOnline === false}
+            style={{ backgroundColor: theme.colors.primary, borderRadius: 8, padding: 12, alignItems: 'center', opacity: syncing || isOnline === false ? 0.5 : 1 }}
           >
             <Text style={{ color: '#FFFFFF', fontWeight: '800' }}>{syncing ? 'جارٍ المزامنة…' : 'مزامنة الآن'}</Text>
           </TouchableOpacity>
