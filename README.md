@@ -25,12 +25,6 @@ pnpm ios           # Launch iOS simulator
 pnpm web           # Start the web version
 ```
 
-- Reset the project (clear cache, etc.):
-
-```bash
-pnpm run reset-project
-```
-
 ### 3. Test and Typecheck
 
 ```bash
