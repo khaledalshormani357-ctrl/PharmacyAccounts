@@ -12,6 +12,9 @@
   },
   "include": [
     "services/atomic-store.ts",
+    "services/password-hash.ts",
+    "services/local-date.ts",
+    "services/money.ts",
     "services/unit-conversion.ts",
     "services/erp-database.ts",
     "services/employee-permissions.ts",

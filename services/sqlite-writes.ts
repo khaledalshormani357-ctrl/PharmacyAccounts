@@ -35,6 +35,7 @@ import type {
   Shift,
   StockMovement,
 } from './erp-database';
+import { roundMoney } from './money';
 import {
   applyDiffToGenericTables,
   applyDiffToTypedTables,
@@ -257,7 +258,7 @@ export function buildSaleWritePlan(input: SalePlanInput): SaleWritePlan {
       change_given: input.change_given,
       remaining: input.remaining,
       cogs: input.total_cogs,
-      gross_profit: input.total - input.total_cogs,
+      gross_profit: roundMoney(input.total - input.total_cogs),
       date: input.date,
       shift_id: input.shift ? input.shift.id : null,
       user_id: input.user_id,
@@ -423,8 +424,8 @@ export function buildSaleWritePlan(input: SalePlanInput): SaleWritePlan {
   if (input.shift) {
     updatedShift = {
       ...input.shift,
-      total_sales: input.shift.total_sales + input.total,
-      expected_cash: (input.shift.expected_cash || input.shift.opening_cash) + input.amount_paid,
+      total_sales: roundMoney(input.shift.total_sales + input.total),
+      expected_cash: roundMoney((input.shift.expected_cash || input.shift.opening_cash) + input.amount_paid),
       updatedAt: input.updated_at_iso,
       syncDeviceId: input.device_id,
     };

@@ -8,6 +8,9 @@
 // Identity: every local row carries `syncId` (remote `client_id`). The
 // local numeric `id` never leaves the device. Conflicts resolve per whole
 // row, last-write-wins on `updatedAt`, ties broken by the larger device id.
+// Exception: customer/supplier `balance` is merged three-way (see
+// mergeBalance below), because whole-row LWW silently drops one device's
+// balance movement when both devices record movements offline.
 //
 // The Supabase client is injected (options.client) instead of imported:
 // the unit-test build has no @supabase/supabase-js, and the engine must
@@ -17,6 +20,7 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import {
   SYNCABLE_COLLECTIONS,
+  applyMergedBalance,
   applyPulledChanges,
   clearSyncedOutbox,
   getAllLocalRows,
@@ -27,6 +31,7 @@ import {
   noteOutboxFailure,
   withOutboxSuppressed,
 } from './erp-database';
+import { roundMoney } from './money';
 
 // ─── Narrow Supabase surface ────────────────────────────────────────
 // Only the calls the engine makes. The real SupabaseClient is passed in
@@ -154,6 +159,31 @@ export function resolveConflict(local: ConflictSide, remote: ConflictSide): 'loc
   const remoteDevice = remote.deviceId ?? '';
   if (remoteDevice !== localDevice) return remoteDevice > localDevice ? 'remote' : 'local';
   return 'local';
+}
+
+/** Collections whose `balance` field is merged instead of LWW. */
+export const BALANCE_COLLECTIONS = ['customers', 'suppliers'] as const;
+
+/**
+ * Three-way balance merge. `base` is the balance both sides last agreed
+ * on (recorded in sync state after every clean sync). When both sides
+ * moved away from base, neither movement may be dropped:
+ * merged = local + remote - base (each side's delta applied once).
+ * Returns null when there is nothing to merge (no base yet, or only
+ * one side moved — plain LWW / pull already yields the right balance).
+ */
+export function mergeBalance(
+  localBalance: number,
+  remoteBalance: number,
+  baseBalance: number | null | undefined,
+): number | null {
+  if (typeof baseBalance !== 'number' || !Number.isFinite(baseBalance)) return null;
+  if (!Number.isFinite(localBalance) || !Number.isFinite(remoteBalance)) return null;
+  const localDelta = roundMoney(localBalance - baseBalance);
+  const remoteDelta = roundMoney(remoteBalance - baseBalance);
+  if (localDelta === 0 || remoteDelta === 0) return null;
+  if (localBalance === remoteBalance) return null;
+  return roundMoney(baseBalance + localDelta + remoteDelta);
 }
 
 /** Local numeric foreign key -> the target collection it points at. */
@@ -378,6 +408,9 @@ export const SYNC_STATE_KEY = '@pharmacy_accounts/sync/v1';
 export interface SyncState {
   deviceId: string;
   lastPullAt: Record<string, string>;
+  /** Last agreed customer/supplier balances, keyed `collection:syncId`,
+   * for the three-way balance merge. Local only, never synced. */
+  balanceBases: Record<string, number>;
   lastPushAt: string | null;
   lastSyncAt: string | null;
   lastError: string | null;
@@ -391,6 +424,10 @@ async function loadSyncState(deviceId: string): Promise<SyncState> {
       return {
         deviceId: typeof parsed.deviceId === 'string' ? parsed.deviceId : deviceId,
         lastPullAt: parsed.lastPullAt && typeof parsed.lastPullAt === 'object' ? parsed.lastPullAt : {},
+        balanceBases: parsed.balanceBases && typeof parsed.balanceBases === 'object'
+          ? Object.fromEntries(Object.entries(parsed.balanceBases)
+              .filter(([, v]) => typeof v === 'number' && Number.isFinite(v)))
+          : {},
         lastPushAt: typeof parsed.lastPushAt === 'string' ? parsed.lastPushAt : null,
         lastSyncAt: typeof parsed.lastSyncAt === 'string' ? parsed.lastSyncAt : null,
         lastError: typeof parsed.lastError === 'string' ? parsed.lastError : null,
@@ -400,7 +437,7 @@ async function loadSyncState(deviceId: string): Promise<SyncState> {
     // Corrupt state starts fresh; the next pull uses the epoch and
     // re-applies everything idempotently by client_id.
   }
-  return { deviceId, lastPullAt: {}, lastPushAt: null, lastSyncAt: null, lastError: null };
+  return { deviceId, lastPullAt: {}, balanceBases: {}, lastPushAt: null, lastSyncAt: null, lastError: null };
 }
 
 async function saveSyncState(state: SyncState): Promise<void> {
@@ -540,6 +577,9 @@ export async function syncNow(options?: SyncOptions): Promise<SyncResult> {
   let pulled = 0;
   let conflictsResolved = 0;
   let deletedApplied = 0;
+  // Balance rows merged during pull: their merged balance still has to
+  // be pushed, so their base must not be refreshed at the end of sync.
+  const pullMergedBalanceKeys = new Set<string>();
 
   const resolveSyncId = localIdResolver();
   let remoteProductIds: Map<string, string> | null = null;
@@ -562,10 +602,59 @@ export async function syncNow(options?: SyncOptions): Promise<SyncResult> {
     return remoteProductIds.get(clientId) ?? null;
   };
 
+  // ── Pre-push balance merge ──
+  // Pushing a customer/supplier row blindly would overwrite the other
+  // device's balance movement on the server before we ever see it.
+  // Fetch the remote balance rows we are about to push and three-way
+  // merge first; if that check cannot run, hold those rows back rather
+  // than risk destroying a movement.
+  const blockedBalanceCollections = new Set<string>();
+  {
+    const pending = getSyncOutboxSnapshot();
+    for (const collection of BALANCE_COLLECTIONS) {
+      const syncIds = pending
+        .filter(e => e.collection === collection && e.op === 'upsert' && e.syncId)
+        .map(e => e.syncId as string);
+      if (syncIds.length === 0) continue;
+      const table = COLLECTION_TABLES[collection];
+      let remoteRows: Record<string, unknown>[] = [];
+      try {
+        const res = await client.from(table).select('*').in('client_id', syncIds);
+        if (res.error) throw new Error(res.error.message);
+        remoteRows = Array.isArray(res.data) ? (res.data as Record<string, unknown>[]) : [];
+      } catch (error) {
+        errors.push(`فحص رصيد ${table}: ${error instanceof Error ? error.message : 'تعذر الاتصال بالخادم'}`);
+        blockedBalanceCollections.add(collection);
+        continue;
+      }
+      for (const remote of remoteRows) {
+        const clientId = remote['client_id'];
+        if (typeof clientId !== 'string' || remote['deleted_at']) continue;
+        const local = getLocalRowBySyncId(collection, clientId);
+        if (!local) continue;
+        const key = `${collection}:${clientId}`;
+        const merged = mergeBalance(
+          Number(local['balance']),
+          Number(remote['balance']),
+          state.balanceBases[key],
+        );
+        if (merged !== null) {
+          applyMergedBalance(collection, clientId, merged);
+          // Base becomes the remote balance we just incorporated, so a
+          // retry after a failed push recomputes the same merged value
+          // instead of applying the remote delta twice.
+          state.balanceBases[key] = Number(remote['balance']);
+          conflictsResolved += 1;
+        }
+      }
+    }
+  }
+
   // ── Push ──
   const outbox = getSyncOutboxSnapshot();
   const byCollection = new Map<string, typeof outbox>();
   for (const entry of outbox) {
+    if (blockedBalanceCollections.has(entry.collection)) continue;
     if (!SYNCABLE_COLLECTIONS.includes(entry.collection)) continue;
     if (!COLLECTION_TABLES[entry.collection]) continue;
     const list = byCollection.get(entry.collection) ?? [];
@@ -695,6 +784,9 @@ export async function syncNow(options?: SyncOptions): Promise<SyncResult> {
       continue;
     }
     const rows = Array.isArray(result.data) ? (result.data as Array<Record<string, unknown>>) : [];
+    const pendingBalanceMerges: {
+      collection: 'customers' | 'suppliers'; syncId: string; balance: number;
+    }[] = [];
     const toUpsert: Array<Record<string, unknown>> = [];
     const toDelete: string[] = [];
     let maxMs = parseSyncTimestamp(since);
@@ -716,24 +808,70 @@ export async function syncNow(options?: SyncOptions): Promise<SyncResult> {
         pulled += 1;
         continue;
       }
+      // Balance merge: both sides moved since the last agreed balance.
+      // Other fields still resolve LWW below; the balance keeps both
+      // movements whichever side wins the row.
+      let mergedBalance: number | null = null;
+      if ((BALANCE_COLLECTIONS as readonly string[]).includes(collection)) {
+        mergedBalance = mergeBalance(
+          Number(local['balance']),
+          Number(remote['balance']),
+          state.balanceBases[`${collection}:${clientId}`],
+        );
+      }
       const winner = resolveConflict(
         { updatedAt: (local['updatedAt'] as string | undefined) ?? null, deviceId: (local['syncDeviceId'] as string | undefined) ?? null },
         { updatedAt: (remote['updated_at'] as string | undefined) ?? null, deviceId: (remote['device_id'] as string | undefined) ?? null },
       );
       if (winner === 'remote') {
-        toUpsert.push(mapRemoteRowToLocal(collection, remote, pullCtx));
+        const mapped = mapRemoteRowToLocal(collection, remote, pullCtx);
+        if (mergedBalance !== null) mapped['balance'] = mergedBalance;
+        toUpsert.push(mapped);
         pulled += 1;
         conflictsResolved += 1;
+      }
+      if (mergedBalance !== null) {
+        const key = `${collection}:${clientId}`;
+        state.balanceBases[key] = Number(remote['balance']);
+        pullMergedBalanceKeys.add(key);
+        pendingBalanceMerges.push({
+          collection: collection as 'customers' | 'suppliers',
+          syncId: clientId,
+          balance: mergedBalance,
+        });
+        if (winner === 'local') conflictsResolved += 1;
       }
     }
     if (toUpsert.length > 0 || toDelete.length > 0) {
       withOutboxSuppressed(() => applyPulledChanges(collection, toUpsert, toDelete));
+    }
+    // Queue merged balances for the next push (unsuppressed on purpose)
+    // so the other device converges on the merged value.
+    for (const merge of pendingBalanceMerges) {
+      applyMergedBalance(merge.collection, merge.syncId, merge.balance);
+    }
+    for (const deletedSyncId of toDelete) {
+      delete state.balanceBases[`${collection}:${deletedSyncId}`];
     }
     if (maxMs > parseSyncTimestamp(since)) {
       state.lastPullAt[table] = new Date(maxMs).toISOString();
     }
   }
 
+  // A clean sync means local and remote agree: record current balances
+  // as the merge base for the next round. Rows merged during pull are
+  // excluded — their merged balance has not reached the server yet.
+  if (errors.length === 0) {
+    for (const collection of BALANCE_COLLECTIONS) {
+      for (const row of getAllLocalRows(collection)) {
+        const syncId = row['syncId'];
+        const balance = Number(row['balance']);
+        if (typeof syncId !== 'string' || !syncId || !Number.isFinite(balance)) continue;
+        const key = `${collection}:${syncId}`;
+        if (!pullMergedBalanceKeys.has(key)) state.balanceBases[key] = balance;
+      }
+    }
+  }
   if (pushed > 0) state.lastPushAt = syncedAt;
   state.lastSyncAt = syncedAt;
   state.lastError = errors.length > 0 ? errors[0] : null;

@@ -10,7 +10,7 @@ import { useFocusEffect } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useTheme } from '@/contexts/ThemeContext';
 import { getSales, cancelSale, getSetting, Sale, flushDatabaseWrites } from '@/services/database';
-import { formatCurrency, formatDate, getToday, AR } from '@/constants/i18n';
+import { formatCurrency, formatDate, getDateRange, getToday, AR } from '@/constants/i18n';
 import { useAlert } from '@/template';
 import { PdfActions } from '@/components/PdfActions';
 import { buildTableReportHtml } from '@/services/pdfReport';
@@ -26,18 +26,6 @@ const PERIODS = [
   { key: 'week', label: 'هذا الأسبوع' },
   { key: 'month', label: 'الشهر' },
 ];
-
-function getDateRange(period: string) {
-  const now = new Date();
-  const todayStr = getToday();
-  if (period === 'today') return { from: todayStr, to: todayStr };
-  if (period === 'week') {
-    const start = new Date(now); start.setDate(now.getDate() - 6);
-    return { from: start.toISOString().split('T')[0], to: todayStr };
-  }
-  const start = new Date(now.getFullYear(), now.getMonth(), 1);
-  return { from: start.toISOString().split('T')[0], to: todayStr };
-}
 
 function SaleCard({ sale, onPress, onCancel, theme }: { sale: Sale; onPress: () => void; onCancel: () => void; theme: any }) {
   const typeColor = sale.sale_type === 'cash' ? theme.colors.income : theme.colors.credit;
