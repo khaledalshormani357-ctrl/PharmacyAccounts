@@ -383,7 +383,10 @@ test('an actual mid-commit failure restores batch, cash, movements, audit, retur
   // eslint-disable-next-line no-extend-native -- scoped deterministic fault injection; immediately restored below
   Date.prototype.toISOString = function () {
     dateCalls += 1;
-    if (dateCalls === 7) throw new Error('forced audit persistence failure');
+    // 4th toISOString call = audit-log stamp inside the commit.
+    // (Was 7 before business dates moved from UTC toISOString() to
+    // device-local dates, which removed 3 calls from this path.)
+    if (dateCalls === 4) throw new Error('forced audit persistence failure');
     return originalToISOString.call(this);
   };
   let failed;

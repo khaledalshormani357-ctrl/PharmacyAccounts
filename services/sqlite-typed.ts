@@ -37,6 +37,7 @@
 
 import type { SnapshotDiff, SnapshotRows } from './sqlite-store';
 import type { Batch, ExpiryRadarItem, InventoryItem, Product } from './erp-database';
+import { getTodayLocal } from './local-date';
 
 // ─── TypedDb ────────────────────────────────────────────────────────
 
@@ -709,7 +710,7 @@ export interface QueryOptions {
 }
 
 function todayOf(opts?: QueryOptions): string {
-  return opts?.today ?? new Date().toISOString().slice(0, 10);
+  return opts?.today ?? getTodayLocal();
 }
 
 function num(value: unknown): number {

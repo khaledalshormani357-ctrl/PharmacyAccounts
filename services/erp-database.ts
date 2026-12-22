@@ -4,6 +4,9 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { toBaseQuantity, priceForUnit, isValidIsoDate, isValidUnitQuantity } from './unit-conversion';
 import { withAtomicMutation } from './atomic-store';
+import { hashPassword, verifyPassword, needsRehash } from './password-hash';
+import { formatLocalDate, getTodayLocal } from './local-date';
+import { roundMoney } from './money';
 import { isPermissionAllowed } from './employee-permissions';
 import {
   AsyncStorageAdapter,
@@ -623,7 +626,9 @@ let persistQueue: Promise<void> = Promise.resolve();
 
 // ─── Helpers ──────────────────────────────────────────────
 const now = () => new Date().toISOString().replace('T', ' ').slice(0, 19);
-const today = () => new Date().toISOString().split('T')[0];
+// Business dates follow the device-local calendar (Asia/Aden), not UTC:
+// toISOString() filed 00:00-02:59 local work under the previous day.
+const today = () => getTodayLocal();
 export const getToday = today;
 
 // ─── Persistence backend (Phase 1: SQLite) ─────────────────────────
@@ -1068,6 +1073,26 @@ export function applyPulledChanges(
   persistStore();
 }
 
+/** Set a customer/supplier balance to a merged value computed by the
+ * sync engine (three-way merge, see services/cloud-sync.ts). Persists
+ * unsuppressed so the merged balance is recorded in the outbox and
+ * pushed on the next sync, letting every device converge. */
+export function applyMergedBalance(
+  collection: 'customers' | 'suppliers',
+  syncId: string,
+  balance: number,
+): boolean {
+  const row = getLocalRowBySyncId(collection, syncId);
+  if (!row) return false;
+  row['balance'] = roundMoney(balance);
+  // Stamp explicitly: when the merged value equals the pulled value the
+  // balance alone would show no diff, and the row must still be queued
+  // for push so other devices converge on the merged balance.
+  row['updatedAt'] = isoNow();
+  persistStore();
+  return true;
+}
+
 function persistStore(): void {
   // Inside an atomic commit, defer the write: addAuditLog() during the
   // commit must not persist an intermediate snapshot (see
@@ -1384,14 +1409,6 @@ async function hydrateStore(): Promise<void> {
   }
 }
 
-function simpleHash(password: string): string {
-  let h = 0;
-  for (let i = 0; i < password.length; i++) {
-    h = ((h << 5) - h + password.charCodeAt(i)) | 0;
-  }
-  return `ph_${Math.abs(h).toString(16)}`;
-}
-
 function nextInvoice(): string {
   return `INV-${String(++invoiceCounter).padStart(6, '0')}`;
 }
@@ -1467,7 +1484,7 @@ export function completeSetup(data: {
   const user: User = {
     id: ids.users++,
     username: data.admin_username,
-    password_hash: simpleHash(data.admin_password),
+    password_hash: hashPassword(data.admin_password),
     full_name: data.owner_name || 'المدير',
     role: 'ADMIN',
     phone: null,
@@ -1514,8 +1531,14 @@ export function authenticateUser(username: string, password: string): AuthResult
   }
   const user = store.users.find(u => u.username === username && u.active);
   if (!user) return { success: false, error: 'المستخدم غير موجود' };
-  if (user.password_hash !== simpleHash(password)) {
+  if (!verifyPassword(password, user.password_hash)) {
     return { success: false, error: 'كلمة المرور غير صحيحة' };
+  }
+  // Migrate legacy (unsalted) hashes transparently on successful login,
+  // so existing users keep their password and end up on PBKDF2.
+  if (needsRehash(user.password_hash)) {
+    user.password_hash = hashPassword(password);
+    persistStore();
   }
   user.last_login = now();
   addAuditLog({ action: 'LOGIN', entity: 'user', entity_id: user.id, user_id: user.id });
@@ -1533,7 +1556,7 @@ export function addUser(data: {
   const denied = checkPermission(actor, 'system.users', 'user');
   if (denied) throw new Error(denied);
   const user: User = {
-    id: ids.users++, username: data.username, password_hash: simpleHash(data.password),
+    id: ids.users++, username: data.username, password_hash: hashPassword(data.password),
     full_name: data.full_name, role: data.role, phone: data.phone ?? null,
     job_title: data.job_title ?? null,
     ...(data.permissions ? { permissions: { ...data.permissions } } : {}),
@@ -1557,7 +1580,7 @@ export function updateUser(id: number, data: Partial<Pick<User, 'full_name' | 'r
   if (data.active !== undefined) user.active = data.active;
   if (data.job_title !== undefined) user.job_title = data.job_title;
   if (data.permissions !== undefined) user.permissions = { ...data.permissions };
-  if (data.password) user.password_hash = simpleHash(data.password);
+  if (data.password) user.password_hash = hashPassword(data.password);
   addAuditLog({ action: 'USER_UPDATE', entity: 'user', entity_id: id,
     after_data: JSON.stringify({ username: user.username, active: user.active, role: user.role, job_title: user.job_title, permissions: user.permissions }) });
   persistStore();
@@ -2080,7 +2103,7 @@ export function getExpiryRadar(): ExpiryRadarItem[] {
 export function getDeadStock(days = 90): InventoryItem[] {
   const cutoff = new Date();
   cutoff.setDate(cutoff.getDate() - days);
-  const cutoffStr = cutoff.toISOString().split('T')[0];
+  const cutoffStr = formatLocalDate(cutoff);
 
   const recentProducts = new Set(
     store.stockMovements
@@ -2313,7 +2336,7 @@ function prepareSale(data: NewSale): { ok: true; prepared: PreparedSale } | { ok
     }
     allocs.forEach(allocation => reserved.set(allocation.batch_id, (reserved.get(allocation.batch_id) || 0) + allocation.quantity));
 
-    const lineTotal = item.quantity * item.unit_price - item.discount;
+    const lineTotal = roundMoney(item.quantity * item.unit_price - item.discount);
     let itemCogs = 0;
     for (const alloc of allocs) {
       itemCogs += alloc.quantity * alloc.purchase_price;
@@ -2332,11 +2355,14 @@ function prepareSale(data: NewSale): { ok: true; prepared: PreparedSale } | { ok
     subtotal += item.line_total;
     totalCogs += item.item_cogs;
   }
-  if (data.discount > subtotal) return { ok: false, error: 'خصم الفاتورة أكبر من مجموع الأصناف' };
-  const total = subtotal - data.discount;
-  const amountPaid = Math.min(data.amount_paid, total);
-  const remaining = total - amountPaid;
-  const changeGiven = data.amount_paid > total ? data.amount_paid - total : 0;
+  subtotal = roundMoney(subtotal);
+  totalCogs = roundMoney(totalCogs);
+  const invoiceDiscount = roundMoney(data.discount);
+  if (invoiceDiscount > subtotal) return { ok: false, error: 'خصم الفاتورة أكبر من مجموع الأصناف' };
+  const total = roundMoney(subtotal - invoiceDiscount);
+  const amountPaid = roundMoney(Math.min(data.amount_paid, total));
+  const remaining = roundMoney(total - amountPaid);
+  const changeGiven = data.amount_paid > total ? roundMoney(data.amount_paid - total) : 0;
 
   const saleDate = data.date || today();
   if (!isValidIsoDate(saleDate)) return { ok: false, error: 'تاريخ فاتورة البيع غير صحيح' };
@@ -2352,12 +2378,12 @@ function prepareSale(data: NewSale): { ok: true; prepared: PreparedSale } | { ok
 
   const customer = data.customer_id ? (store.customers.find(c => c.id === data.customer_id) ?? null) : null;
   const customerBalanceAfter =
-    ((data.sale_type === 'credit' || remaining > 0) && customer) ? customer.balance + remaining : null;
+    ((data.sale_type === 'credit' || remaining > 0) && customer) ? roundMoney(customer.balance + remaining) : null;
   const shift = data.shift_id ? (store.shifts.find(s => s.id === data.shift_id) ?? null) : null;
   return {
     ok: true,
     prepared: {
-      data, items: resolvedItems, subtotal, total, amount_paid: amountPaid,
+      data: { ...data, discount: invoiceDiscount }, items: resolvedItems, subtotal, total, amount_paid: amountPaid,
       change_given: changeGiven, remaining, total_cogs: totalCogs, sale_date: saleDate,
       customer, customer_name: customer?.name ?? null,
       customer_balance_after: customerBalanceAfter, shift,
@@ -2472,14 +2498,14 @@ function executePreparedSaleInMemory(prepared: PreparedSale): SaleResult {
 
   // Update sale COGS and profit
   sale.cogs = totalCogs;
-  sale.gross_profit = total - totalCogs;
+  sale.gross_profit = roundMoney(total - totalCogs);
   store.sales.push(sale);
 
   // Customer balance for credit sales
   if ((data.sale_type === 'credit' || remaining > 0) && data.customer_id) {
     const customer = prepared.customer;
     if (customer) {
-      customer.balance += remaining;
+      customer.balance = roundMoney(customer.balance + remaining);
       store.customerTransactions.push({
         id: ids.customerTx++,
         customer_id: data.customer_id,
@@ -2527,8 +2553,8 @@ function executePreparedSaleInMemory(prepared: PreparedSale): SaleResult {
   if (data.shift_id) {
     const shift = prepared.shift;
     if (shift) {
-      shift.total_sales += total;
-      shift.expected_cash = (shift.expected_cash || shift.opening_cash) + amountPaid;
+      shift.total_sales = roundMoney(shift.total_sales + total);
+      shift.expected_cash = roundMoney((shift.expected_cash || shift.opening_cash) + amountPaid);
     }
   }
 
@@ -2769,10 +2795,24 @@ export function cancelSale(id: number, reason: string, user_id?: number, actor?:
         });
     });
 
-  // Reverse customer balance
+  // Reverse customer balance, with a ledger entry so the customer
+  // statement (and any balance reconciliation) sees the movement.
   if (sale.remaining > 0 && sale.customer_id) {
     const customer = store.customers.find(c => c.id === sale.customer_id);
-    if (customer) customer.balance -= sale.remaining;
+    if (customer) {
+      customer.balance = roundMoney(customer.balance - sale.remaining);
+      store.customerTransactions.push({
+        id: ids.customerTx++,
+        customer_id: customer.id,
+        type: 'adjustment',
+        amount: -sale.remaining,
+        balance_after: customer.balance,
+        reference_id: sale.id,
+        note: `إلغاء فاتورة ${sale.invoice_number}`,
+        date: today(),
+        created_at: now(),
+      });
+    }
   }
 
   // Reverse cash
@@ -2927,10 +2967,10 @@ export function createDirectSaleReturn(data: NewDirectSaleReturn): ReturnResult<
     if (!product || !batch || batch.product_id !== product.id) return { success: false, error: 'الصنف أو الدفعة غير موجودة' };
     if (!Number.isFinite(row.quantity) || row.quantity <= 0 || !Number.isFinite(row.unit_price) || row.unit_price < 0) return { success: false, error: 'الكمية أو سعر الرد غير صحيح' };
     if (condition === 'SELLABLE' && batch.status === 'RECALLED') return { success: false, error: 'لا يمكن إعادة دفعة مسحوبة من التداول إلى المخزون المتاح' };
-    const amount = row.quantity * row.unit_price;
+    const amount = roundMoney(row.quantity * row.unit_price);
     prepared.push({ product, batch, quantity: row.quantity, price: row.unit_price, amount, cogs: condition === 'SELLABLE' ? row.quantity * batch.purchase_price : 0 });
   }
-  const total = prepared.reduce((s, x) => s + x.amount, 0);
+  const total = roundMoney(prepared.reduce((s, x) => s + x.amount, 0));
   try { return commitReturnAtomically(() => {
     const id = ids.saleReturns++, number = nextSaleReturnNumber(id);
     const items: SaleReturnItem[] = prepared.map(x => ({ id: ids.saleReturnItems++, return_id: id, sale_item_id: 0, product_id: x.product.id,
@@ -2953,7 +2993,7 @@ export function createDirectSaleReturn(data: NewDirectSaleReturn): ReturnResult<
         note: 'مرتجع مبيعات مباشر', user_id: data.user_id ?? null, created_at: now() });
     }
     store.saleReturns.push(record);
-    if (customer && record.credit_reduction > 0) { customer.balance -= total; store.customerTransactions.push({ id: ids.customerTx++, customer_id: customer.id,
+    if (customer && record.credit_reduction > 0) { customer.balance = roundMoney(customer.balance - total); store.customerTransactions.push({ id: ids.customerTx++, customer_id: customer.id,
       type: 'return', amount: -total, balance_after: customer.balance, reference_id: id, note: 'مرتجع مبيعات مباشر ' + number, date: today(), created_at: now() }); }
     if (record.cash_refund > 0) { const shift = getOpenShift(); store.cashTransactions.push({ id: ids.cashTx++, type: 'CUSTOMER_REFUND',
       amount: -total, reference_type: 'sale_return', reference_id: id, shift_id: shift?.id ?? null, note: 'رد نقدي لمرتجع مباشر ' + number,
@@ -2988,9 +3028,9 @@ export function createDirectPurchaseReturn(data: NewDirectPurchaseReturn): Retur
     if (!product || !batch || batch.product_id !== product.id) return { success: false, error: 'الصنف أو الدفعة غير موجودة' };
     if (supplier && batch.supplier_id != null && batch.supplier_id !== supplier.id) return { success: false, error: 'الدفعة لا تتبع المورد المحدد' };
     if (!Number.isFinite(row.quantity) || row.quantity <= 0 || row.quantity > batch.quantity || !Number.isFinite(row.unit_price) || row.unit_price < 0) return { success: false, error: 'الكمية تتجاوز رصيد الدفعة أو السعر غير صحيح' };
-    prepared.push({ product, batch, quantity: row.quantity, price: row.unit_price, amount: row.quantity * row.unit_price });
+    prepared.push({ product, batch, quantity: row.quantity, price: row.unit_price, amount: roundMoney(row.quantity * row.unit_price) });
   }
-  const total = prepared.reduce((s, x) => s + x.amount, 0);
+  const total = roundMoney(prepared.reduce((s, x) => s + x.amount, 0));
   try { return commitReturnAtomically(() => {
     const id = ids.purchaseReturns++, number = nextPurchaseReturnNumber(id);
     const items: PurchaseReturnItem[] = prepared.map(x => ({ id: ids.purchaseReturnItems++, return_id: id, purchase_item_id: 0,
@@ -3010,7 +3050,7 @@ export function createDirectPurchaseReturn(data: NewDirectPurchaseReturn): Retur
         reference_id: id, note: 'مرتجع مشتريات مباشر إلى المورد', user_id: data.user_id ?? null, created_at: now() });
     }
     store.purchaseReturns.push(record);
-    if (supplier && record.payable_reduction > 0) { supplier.balance -= total; store.supplierTransactions.push({ id: ids.supplierTx++, supplier_id: supplier.id,
+    if (supplier && record.payable_reduction > 0) { supplier.balance = roundMoney(supplier.balance - total); store.supplierTransactions.push({ id: ids.supplierTx++, supplier_id: supplier.id,
       type: 'return', amount: -total, balance_after: supplier.balance, reference_id: id, note: 'مرتجع مشتريات مباشر ' + number, date: today(), created_at: now() }); }
     if (record.cash_refund > 0) { const shift = getOpenShift(); store.cashTransactions.push({ id: ids.cashTx++, type: 'PURCHASE_RETURN',
       amount: total, reference_type: 'purchase_return', reference_id: id, shift_id: shift?.id ?? null, note: 'استرداد نقدي لمرتجع مباشر ' + number,
@@ -3052,7 +3092,7 @@ export function createSaleReturn(data: NewSaleReturn, actor?: User | null): Retu
     const previouslyReturned = getSaleItemReturnedQuantity(item.id);
     const invoiceDiscountShare = sale.subtotal > 0 ? sale.discount * item.line_total / sale.subtotal : 0;
     const netLineAmount = Math.max(0, item.line_total - invoiceDiscountShare);
-    const amount = item.quantity > 0 ? request.quantity * netLineAmount / item.quantity : 0;
+    const amount = roundMoney(item.quantity > 0 ? request.quantity * netLineAmount / item.quantity : 0);
 
     const sourceAllocations = store.saleBatchAllocations.filter(allocation => allocation.sale_item_id === item.id);
     let remainingBase = baseQuantity;
@@ -3078,7 +3118,7 @@ export function createSaleReturn(data: NewSaleReturn, actor?: User | null): Retu
     prepared.push({ item, quantity: request.quantity, previouslyReturned, factor, baseQuantity, amount, returnedCogs, allocations });
   }
 
-  const total = prepared.reduce((sum, line) => sum + line.amount, 0);
+  const total = roundMoney(prepared.reduce((sum, line) => sum + line.amount, 0));
   const creditReduction = usesCustomerAccount ? total : 0;
   const cashRefund = settlementMethod === 'CASH_REFUND' ? total : 0;
 
@@ -3121,7 +3161,7 @@ export function createSaleReturn(data: NewSaleReturn, actor?: User | null): Retu
       }
       store.saleReturns.push(record);
       if (customer && creditReduction > 0) {
-        customer.balance -= creditReduction;
+        customer.balance = roundMoney(customer.balance - creditReduction);
         store.customerTransactions.push({ id: ids.customerTx++, customer_id: customer.id, type: 'return',
           amount: -creditReduction, balance_after: customer.balance, reference_id: returnId,
           note: `مرتجع ${returnNumber} من فاتورة ${sale.invoice_number}`, date: today(), created_at: now() });
@@ -3204,15 +3244,18 @@ export function createPurchase(data: NewPurchase, actor?: User | null): Purchase
         return { success: false, error: `أدخل تاريخ انتهاء صحيحًا للصنف ${product.trade_name}` };
       }
       const qtyInInvUnit = toBaseQuantity(item.quantity, factor);
-      const lineTotal = item.quantity * item.purchase_price - item.discount;
+      const lineTotal = roundMoney(item.quantity * item.purchase_price - item.discount);
       subtotal += lineTotal;
       resolvedItems.push({ ...item, qty_in_inv_unit: qtyInInvUnit, conversion_factor: factor });
     }
 
-    if (data.discount > subtotal) return { success: false, error: 'خصم الفاتورة أكبر من مجموع الأصناف' };
-    const total = subtotal - data.discount;
-    if (data.amount_paid > total) return { success: false, error: 'المبلغ المدفوع أكبر من إجمالي الفاتورة' };
-    const remaining = total - data.amount_paid;
+    subtotal = roundMoney(subtotal);
+    const invoiceDiscount = roundMoney(data.discount);
+    const amountPaid = roundMoney(data.amount_paid);
+    if (invoiceDiscount > subtotal) return { success: false, error: 'خصم الفاتورة أكبر من مجموع الأصناف' };
+    const total = roundMoney(subtotal - invoiceDiscount);
+    if (amountPaid > total) return { success: false, error: 'المبلغ المدفوع أكبر من إجمالي الفاتورة' };
+    const remaining = roundMoney(total - amountPaid);
 
     // Commit purchase, batch quantities, supplier balance and cash atomically.
     return commitReturnAtomically(() => {
@@ -3225,9 +3268,9 @@ export function createPurchase(data: NewPurchase, actor?: User | null): Purchase
         : null,
       date: purchaseDate,
       subtotal,
-      discount: data.discount,
+      discount: invoiceDiscount,
       total,
-      amount_paid: data.amount_paid,
+      amount_paid: amountPaid,
       remaining,
       notes: data.notes ?? null,
       cancelled: false,
@@ -3241,9 +3284,9 @@ export function createPurchase(data: NewPurchase, actor?: User | null): Purchase
 
     for (const item of resolvedItems) {
       const product = getProduct(item.product_id)!;
-      const lineTotal = item.quantity * item.purchase_price - item.discount;
+      const lineTotal = roundMoney(item.quantity * item.purchase_price - item.discount);
       const totalQty = (item.quantity + item.free_quantity) * item.conversion_factor;
-      const invoiceDiscountShare = subtotal > 0 ? data.discount * lineTotal / subtotal : 0;
+      const invoiceDiscountShare = subtotal > 0 ? invoiceDiscount * lineTotal / subtotal : 0;
       const netLineCost = Math.max(0, lineTotal - invoiceDiscountShare);
       const basePurchasePrice = totalQty > 0 ? netLineCost / totalQty : 0;
 
@@ -3315,7 +3358,7 @@ export function createPurchase(data: NewPurchase, actor?: User | null): Purchase
     if (data.supplier_id && remaining > 0) {
       const supplier = store.suppliers.find(s => s.id === data.supplier_id);
       if (supplier) {
-        supplier.balance += remaining;
+        supplier.balance = roundMoney(supplier.balance + remaining);
         store.supplierTransactions.push({
           id: ids.supplierTx++,
           supplier_id: data.supplier_id,
@@ -3327,6 +3370,21 @@ export function createPurchase(data: NewPurchase, actor?: User | null): Purchase
           date: purchaseDate,
           created_at: now(),
         });
+        if (amountPaid > 0) {
+          // Ledger completeness: without this entry the statement sum
+          // (total) disagrees with the balance movement (remaining).
+          store.supplierTransactions.push({
+            id: ids.supplierTx++,
+            supplier_id: data.supplier_id,
+            type: 'payment',
+            amount: -amountPaid,
+            balance_after: supplier.balance,
+            reference_id: purchase.id,
+            note: `دفعة من فاتورة شراء ${purchase.invoice_number}`,
+            date: purchaseDate,
+            created_at: now(),
+          });
+        }
       }
     }
 
@@ -3389,7 +3447,7 @@ export function cancelPurchaseInvoice(id: number, reason: string, user_id?: numb
       if (purchase.supplier_id && purchase.remaining > 0) {
         const supplier = store.suppliers.find(s => s.id === purchase.supplier_id);
         if (supplier) {
-          supplier.balance = Math.max(0, supplier.balance - purchase.remaining);
+          supplier.balance = roundMoney(Math.max(0, supplier.balance - purchase.remaining));
           store.supplierTransactions.push({ id: ids.supplierTx++, supplier_id: supplier.id, type: 'adjustment',
             amount: -purchase.remaining, balance_after: supplier.balance, reference_id: id, note: 'إلغاء فاتورة شراء ' + purchase.invoice_number + ': ' + reason.trim(), date: today(), created_at: now() });
         }
@@ -3479,7 +3537,7 @@ export function cancelSaleReturn(id: number, reason: string, user_id?: number | 
       }
       const customer = record.customer_id ? store.customers.find(entry => entry.id === record.customer_id) : null;
       if (customer && record.credit_reduction > 0) {
-        customer.balance += record.credit_reduction;
+        customer.balance = roundMoney(customer.balance + record.credit_reduction);
         store.customerTransactions.push({ id: ids.customerTx++, customer_id: customer.id, type: 'adjustment',
           amount: record.credit_reduction, balance_after: customer.balance, reference_id: id,
           note: 'عكس مرتجع مبيعات ' + (record.return_number ?? id) + ': ' + reason.trim(), date: today(), created_at: now() });
@@ -3517,7 +3575,7 @@ export function cancelPurchaseReturn(id: number, reason: string, user_id?: numbe
       }
       const supplier = record.supplier_id ? store.suppliers.find(entry => entry.id === record.supplier_id) : null;
       if (supplier && record.payable_reduction > 0) {
-        supplier.balance += record.payable_reduction;
+        supplier.balance = roundMoney(supplier.balance + record.payable_reduction);
         store.supplierTransactions.push({ id: ids.supplierTx++, supplier_id: supplier.id, type: 'adjustment',
           amount: record.payable_reduction, balance_after: supplier.balance, reference_id: id,
           note: 'عكس مرتجع مشتريات ' + (record.return_number ?? id) + ': ' + reason.trim(), date: today(), created_at: now() });
@@ -3577,11 +3635,11 @@ export function createPurchaseReturn(data: NewPurchaseReturn, actor?: User | nul
     const invoiceDiscountShare = purchase.subtotal > 0 ? purchase.discount * item.line_total / purchase.subtotal : 0;
     const netLineAmount = Math.max(0, item.line_total - invoiceDiscountShare);
     const receivedQuantity = item.quantity + item.free_quantity;
-    const amount = receivedQuantity > 0 ? request.quantity * netLineAmount / receivedQuantity : 0;
+    const amount = roundMoney(receivedQuantity > 0 ? request.quantity * netLineAmount / receivedQuantity : 0);
     prepared.push({ item, batch, quantity: request.quantity, previouslyReturned: getPurchaseItemReturnedQuantity(item.id), factor, baseQuantity, amount });
   }
 
-  const total = prepared.reduce((sum, line) => sum + line.amount, 0);
+  const total = roundMoney(prepared.reduce((sum, line) => sum + line.amount, 0));
   const payableReduction = settlementMethod === 'SUPPLIER_BALANCE' ? total : 0;
   const cashRefund = settlementMethod === 'CASH_REFUND' ? total : 0;
 
@@ -3617,7 +3675,7 @@ export function createPurchaseReturn(data: NewPurchaseReturn, actor?: User | nul
       }
       store.purchaseReturns.push(record);
       if (supplier && payableReduction > 0) {
-        supplier.balance -= payableReduction;
+        supplier.balance = roundMoney(supplier.balance - payableReduction);
         store.supplierTransactions.push({ id: ids.supplierTx++, supplier_id: supplier.id, type: 'return',
           amount: -payableReduction, balance_after: supplier.balance, reference_id: returnId,
           note: `مرتجع ${returnNumber} من فاتورة ${purchase.invoice_number}`, date: today(), created_at: now() });
@@ -3664,7 +3722,7 @@ export function addCustomer(data: {
 }, actor?: User | null): Customer {
   const denied = checkPermission(actor, 'customers.manage', 'customer');
   if (denied) throw new Error(denied);
-  const openingBalance = Number(data.opening_balance ?? 0);
+  const openingBalance = roundMoney(Number(data.opening_balance ?? 0));
   if (!Number.isFinite(openingBalance) || openingBalance < 0) throw new Error('الرصيد الافتتاحي غير صالح');
   const customer: Customer = {
     id: ids.customers++,
@@ -3706,7 +3764,8 @@ export function recordCustomerPayment(customer_id: number, amount: number, note?
   if (!Number.isFinite(amount) || amount <= 0) throw new Error('مبلغ القبض غير صالح');
   const customer = store.customers.find(c => c.id === customer_id);
   if (!customer) throw new Error('العميل غير موجود');
-  customer.balance -= amount;
+  amount = roundMoney(amount);
+  customer.balance = roundMoney(customer.balance - amount);
   store.customerTransactions.push({
     id: ids.customerTx++,
     customer_id,
@@ -3763,7 +3822,7 @@ export function getSupplier(id: number): Supplier | null {
 export function addSupplier(data: {
   name: string; phone?: string; address?: string; credit_limit?: number; opening_balance?: number; notes?: string;
 }): Supplier {
-  const openingBalance = Number(data.opening_balance ?? 0);
+  const openingBalance = roundMoney(Number(data.opening_balance ?? 0));
   if (!Number.isFinite(openingBalance) || openingBalance < 0) throw new Error('الرصيد الافتتاحي غير صالح');
   const supplier: Supplier = {
     id: ids.suppliers++,
@@ -3796,7 +3855,8 @@ export function recordSupplierPayment(supplier_id: number, amount: number, note?
   if (!Number.isFinite(amount) || amount <= 0) throw new Error('مبلغ الصرف غير صالح');
   const supplier = store.suppliers.find(s => s.id === supplier_id);
   if (!supplier) throw new Error('المورد غير موجود');
-  supplier.balance -= amount;
+  amount = roundMoney(amount);
+  supplier.balance = roundMoney(supplier.balance - amount);
   store.supplierTransactions.push({
     id: ids.supplierTx++,
     supplier_id,

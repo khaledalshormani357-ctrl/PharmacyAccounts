@@ -1,4 +1,5 @@
 // Smart Pharmacy ERP — Arabic i18n + utilities
+import { formatLocalDate, getLocalDateRange, getTodayLocal } from '@/services/local-date';
 export const AR = {
   appName: 'صيدلية ذكية',
   appSubtitle: 'نظام إدارة الصيدليات',
@@ -301,31 +302,12 @@ export function formatDateTime(dateStr: string): string {
 }
 
 export function getToday(): string {
-  return new Date().toISOString().split('T')[0];
+  // Device-local calendar day (Asia/Aden), not the UTC date.
+  return getTodayLocal();
 }
 
 export function getDateRange(period: string): { from: string; to: string } {
-  const now = new Date();
-  const todayStr = getToday();
-  if (period === 'today') return { from: todayStr, to: todayStr };
-  if (period === 'yesterday') {
-    const d = new Date(now); d.setDate(d.getDate() - 1);
-    const s = d.toISOString().split('T')[0];
-    return { from: s, to: s };
-  }
-  if (period === 'week') {
-    const start = new Date(now); start.setDate(now.getDate() - 6);
-    return { from: start.toISOString().split('T')[0], to: todayStr };
-  }
-  if (period === 'month') {
-    const start = new Date(now.getFullYear(), now.getMonth(), 1);
-    return { from: start.toISOString().split('T')[0], to: todayStr };
-  }
-  if (period === 'year') {
-    const start = new Date(now.getFullYear(), 0, 1);
-    return { from: start.toISOString().split('T')[0], to: todayStr };
-  }
-  return { from: todayStr, to: todayStr };
+  return getLocalDateRange(period);
 }
 
 export function getTransactionTypeLabel(type: string): string {
@@ -353,5 +335,5 @@ export function expiryLabel(days: number): string {
   if (days <= 30) return `تنتهي خلال ${days} يوم`;
   if (days <= 60) return `تنتهي خلال شهرين`;
   if (days <= 90) return `تنتهي خلال 3 أشهر`;
-  return `تنتهي ${formatDate(new Date(Date.now() + days * 86400000).toISOString().split('T')[0])}`;
+  return `تنتهي ${formatDate(formatLocalDate(new Date(Date.now() + days * 86400000)))}`;
 }
